@@ -608,6 +608,9 @@ pub struct LoggingHttpConfig {
     /// Return errors to the logger when internal queue is full or closed.
     #[serde(default = "crate::util::default_true")]
     pub back_pressure: bool,
+    /// Print errors of the HTTP log appender itself to stderr.
+    #[serde(default = "crate::util::default_true")]
+    pub report_errors: bool,
     /// Do not initiate new HTTP request on receiving flush operation.
     ///
     /// Note that [`mod@tracing_subscriber::fmt`] subsystem usually likes to send flushes

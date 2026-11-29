@@ -2,6 +2,7 @@
 
 use std::{collections::HashMap, marker::PhantomData};
 
+use config::Source as _;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -19,6 +20,7 @@ use crate::{
     metrics::{MetricsBuilder, MetricsState},
     probes::ProbeConfig,
     runtime::RuntimeConfig,
+    secrets::{SecretError, SecretProvider, decrypt_tree},
     telemetry::TelemetryConfig,
     tracing::TracingConfig,
 };
@@ -75,6 +77,9 @@ pub enum ServiceConfigError {
     /// Configuration builder error
     #[error(transparent)]
     Config(#[from] config::ConfigError),
+    /// Unable to decrypt an encrypted configuration value
+    #[error(transparent)]
+    Secret(#[from] SecretError),
 }
 
 /// Builder for service configuration.
@@ -84,6 +89,7 @@ where
     C: Clone + std::fmt::Debug,
 {
     builder: config::ConfigBuilder<config::builder::DefaultState>,
+    secret_providers: Vec<Box<dyn SecretProvider>>,
     _type: PhantomData<C>,
 }
 
@@ -95,6 +101,7 @@ where
     pub fn new() -> Self {
         Self {
             builder: config::Config::builder(),
+            secret_providers: Vec::new(),
             _type: PhantomData,
         }
     }
@@ -119,11 +126,24 @@ where
     ///
     /// See [`config::builder::ConfigBuilder::build`].
     ///
+    /// String values of the form `ENC[scheme:payload]` are decrypted using providers added with
+    /// [`Self::with_secret_provider`].
+    ///
     /// # Errors
     ///
-    /// Returns `Err` if some configuration loading was unsuccessful.
+    /// Returns `Err` if some configuration loading or decryption was unsuccessful.
     pub fn build(self) -> Result<ServiceConfig<C>, ServiceConfigError> {
-        self.builder.build()?.try_deserialize().map_err(Into::into)
+        let table = self.builder.build()?.collect()?;
+        let mut root = config::Value::new(None, config::ValueKind::Table(table));
+        decrypt_tree(&mut root, &self.secret_providers, "")?;
+        root.try_deserialize().map_err(Into::into)
+    }
+
+    /// Add a provider that decrypts configuration values of the form `ENC[scheme:payload]`,
+    /// where `scheme` is [`SecretProvider::scheme`].
+    pub fn with_secret_provider(mut self, provider: impl SecretProvider + 'static) -> Self {
+        self.secret_providers.push(Box::new(provider));
+        self
     }
 
     /// Add a custom object implementing [`Source`] trait as a source of service configuration.
@@ -268,4 +288,52 @@ pub struct HandlerConfig {
     /// Required RBAC permissions.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub permissions: Vec<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Toy provider: "decrypts" by reversing the payload.
+    struct Reverse;
+
+    impl SecretProvider for Reverse {
+        fn scheme(&self) -> &str {
+            "rev"
+        }
+
+        fn decrypt(
+            &self,
+            payload: &str,
+        ) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
+            Ok(payload.chars().rev().collect())
+        }
+    }
+
+    const YAML: &str = r#"
+http_clients:
+  logs:
+    kind: plain
+    headers:
+      Authorization: "ENC[rev:terces]"
+"#;
+
+    fn builder() -> ServiceConfigBuilder<()> {
+        ServiceConfig::builder().with_source(config::File::from_str(YAML, config::FileFormat::Yaml))
+    }
+
+    #[test]
+    fn decrypts_values_while_building() {
+        let cfg = builder().with_secret_provider(Reverse).build().unwrap();
+        assert_eq!(
+            cfg.app.http_clients["logs"].extra_headers["Authorization"],
+            "secret"
+        );
+    }
+
+    #[test]
+    fn fails_without_matching_provider() {
+        let err = builder().build().unwrap_err();
+        assert!(matches!(err, ServiceConfigError::Secret(_)));
+    }
 }

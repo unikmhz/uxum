@@ -13,6 +13,16 @@ pub enum HttpClientError {
     /// HTTP client error.
     #[error("HTTP client error: {0}")]
     Reqwest(#[from] reqwest::Error),
+    /// Invalid extra header in configuration.
+    ///
+    /// The header value is deliberately left out of the message, as it may be a secret.
+    #[error("Invalid extra header `{name}`: {source}")]
+    InvalidHeader {
+        /// Name of the header, as written in configuration.
+        name: String,
+        /// Underlying error.
+        source: ::http::Error,
+    },
     /// Error loading TLS identity.
     #[error("Error loading TLS identity: {0}")]
     IdentityLoad(IoError),

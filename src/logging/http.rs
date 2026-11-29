@@ -50,6 +50,15 @@ pub enum HttpLogAppenderError {
 /// with large volume of spurious errors.
 const EMIT_NTH_ERROR: u32 = 100;
 
+/// Print an internal error to stderr, unless error reporting is turned off in configuration.
+macro_rules! report {
+    ($enabled:expr, $($arg:tt)*) => {
+        if $enabled {
+            eprintln!($($arg)*);
+        }
+    };
+}
+
 /// Wrapper for HTTP client for use in sending logs from [`mod@tracing_subscriber::fmt`].
 pub struct HttpLogAppender {
     /// Sender end of message queue.
@@ -64,6 +73,8 @@ pub struct HttpLogAppender {
     err_count: u32,
     /// Return errors to the logger when internal queue is full or closed.
     back_pressure: bool,
+    /// Print internal errors to stderr.
+    report_errors: bool,
 }
 
 /// Parameters passed into log sender thread.
@@ -90,6 +101,8 @@ struct HttpLogAppenderThread {
     periodic_flush: Option<Duration>,
     /// Compression to apply to request bodies.
     compression: Option<LoggingHttpCompression>,
+    /// Print internal errors to stderr.
+    report_errors: bool,
 }
 
 /// Type which inhabits HTTP log queue.
@@ -149,13 +162,18 @@ impl HttpLogAppender {
             ignore_flush: config.ignore_flush,
             periodic_flush: config.periodic_flush,
             compression: config.compression,
+            report_errors: config.report_errors,
         };
+        let report_errors = config.report_errors;
         let thread_num = THREAD_COUNTER.fetch_and(1, Ordering::Relaxed);
         let writer_thread = std::thread::Builder::new()
             .name(format!("http-logger-{thread_num}"))
             .spawn_with_priority(ThreadPriority::Min, move |setprio| {
                 if let Err(err) = setprio {
-                    eprintln!("Unable to set thread priority for HTTP sender thread: {err}");
+                    report!(
+                        report_errors,
+                        "Unable to set thread priority for HTTP sender thread: {err}"
+                    );
                 }
                 http_logger_thread(thread_params)
             })
@@ -166,6 +184,7 @@ impl HttpLogAppender {
             thread: Some(writer_thread),
             err_count: 0,
             back_pressure: config.back_pressure,
+            report_errors,
         })
     }
 
@@ -173,8 +192,12 @@ impl HttpLogAppender {
     fn alert_stderr(&mut self, err: &TrySendError<HttpLog>) {
         if self.err_count == 0 {
             match err {
-                TrySendError::Full(inner) => eprintln!("HTTP log queue full: {inner}"),
-                TrySendError::Closed(inner) => eprintln!("HTTP log queue closed: {inner}"),
+                TrySendError::Full(inner) => {
+                    report!(self.report_errors, "HTTP log queue full: {inner}");
+                }
+                TrySendError::Closed(inner) => {
+                    report!(self.report_errors, "HTTP log queue closed: {inner}");
+                }
             }
         }
         self.err_count += 1;
@@ -195,8 +218,14 @@ impl Drop for HttpLogAppender {
         if let Some(thread) = self.thread.take() {
             match thread.join() {
                 Ok(Ok(_)) => {}
-                Ok(Err(err)) => eprintln!("Unable to shut down HTTP log appender thread: {err}"),
-                Err(_) => eprintln!("HTTP log appender thread panic detected"),
+                Ok(Err(err)) => report!(
+                    self.report_errors,
+                    "Unable to shut down HTTP log appender thread: {err}"
+                ),
+                Err(_) => report!(
+                    self.report_errors,
+                    "HTTP log appender thread panic detected"
+                ),
             }
         }
     }
@@ -305,7 +334,7 @@ async fn send_logs(params: &HttpLogAppenderThread, logs: &[Vec<u8>]) {
         body.extend_from_slice(line.as_slice());
     }
 
-    let (body, encoding_header) = compress_body(body, params.compression);
+    let (body, encoding_header) = compress_body(body, params.compression, params.report_errors);
     let mut request = params
         .client
         .request(params.method.clone(), params.endpoint.clone())
@@ -320,12 +349,15 @@ async fn send_logs(params: &HttpLogAppenderThread, logs: &[Vec<u8>]) {
     let resp = match request.body(body).send().await {
         Ok(r) => r,
         Err(err) => {
-            eprintln!("Unable to send HTTP logs: {err}");
+            report!(params.report_errors, "Unable to send HTTP logs: {err}");
             return;
         }
     };
     if let Err(err) = resp.error_for_status() {
-        eprintln!("Error response received after sending HTTP logs: {err}");
+        report!(
+            params.report_errors,
+            "Error response received after sending HTTP logs: {err}"
+        );
     };
 }
 
@@ -335,9 +367,14 @@ async fn send_logs(params: &HttpLogAppenderThread, logs: &[Vec<u8>]) {
 /// 'content-encoding' header.
 /// If the compression was not requested OR was requested but failed
 /// - the original request body is returned with `None` value for header.
+#[cfg_attr(
+    not(any(feature = "http_log_gzip", feature = "http_log_zstd")),
+    allow(unused_variables)
+)]
 fn compress_body(
     body: Vec<u8>,
     compression: Option<LoggingHttpCompression>,
+    report_errors: bool,
 ) -> (Vec<u8>, Option<HeaderValue>) {
     let Some(compression) = compression else {
         return (body, None);
@@ -354,7 +391,10 @@ fn compress_body(
                     return (compressed, Some(HeaderValue::from_static("gzip")));
                 }
             }
-            eprintln!("HTTP log appender: gzip compression failed, sending uncompressed");
+            report!(
+                report_errors,
+                "HTTP log appender: gzip compression failed, sending uncompressed"
+            );
             (body, None)
         }
         #[cfg(feature = "http_log_zstd")]
@@ -369,11 +409,17 @@ fn compress_body(
                             return (compressed, Some(HeaderValue::from_static("zstd")));
                         }
                     }
-                    eprintln!("HTTP log appender: zstd compression failed, sending uncompressed");
+                    report!(
+                        report_errors,
+                        "HTTP log appender: zstd compression failed, sending uncompressed"
+                    );
                     (body, None)
                 }
                 Err(_) => {
-                    eprintln!("HTTP log appender: zstd encoder init failed, sending uncompressed");
+                    report!(
+                        report_errors,
+                        "HTTP log appender: zstd encoder init failed, sending uncompressed"
+                    );
                     (body, None)
                 }
             }
@@ -386,9 +432,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn http_config_reports_errors_by_default() {
+        let cfg: LoggingHttpConfig =
+            serde_json::from_str(r#"{"endpoint": "http://localhost/logs"}"#).expect("valid json");
+        assert!(cfg.report_errors);
+        let cfg: LoggingHttpConfig = serde_json::from_str(
+            r#"{"endpoint": "http://localhost/logs", "report_errors": false}"#,
+        )
+        .expect("valid json");
+        assert!(!cfg.report_errors);
+    }
+
+    #[test]
     fn no_compression_returns_body_unchanged() {
         let body = b"line1\nline2\n".to_vec();
-        let (out, hdr) = compress_body(body.clone(), None);
+        let (out, hdr) = compress_body(body.clone(), None, false);
         assert!(hdr.is_none());
         assert_eq!(out, body);
     }
@@ -397,7 +455,8 @@ mod tests {
     #[test]
     fn gzip_roundtrip() {
         let body = b"{\"level\":\"INFO\"}\n{\"level\":\"ERROR\"}\n".to_vec();
-        let (compressed, hdr) = compress_body(body.clone(), Some(LoggingHttpCompression::Gzip));
+        let (compressed, hdr) =
+            compress_body(body.clone(), Some(LoggingHttpCompression::Gzip), false);
         assert!(
             hdr.is_some(),
             "content-encoding header is None for successfully compressed body"
@@ -418,7 +477,8 @@ mod tests {
     #[test]
     fn zstd_roundtrip() {
         let body = b"{\"level\":\"INFO\"}\n{\"level\":\"ERROR\"}\n".to_vec();
-        let (compressed, hdr) = compress_body(body.clone(), Some(LoggingHttpCompression::Zstd));
+        let (compressed, hdr) =
+            compress_body(body.clone(), Some(LoggingHttpCompression::Zstd), false);
         assert!(
             hdr.is_some(),
             "content-encoding header is None for successfully compressed body"
