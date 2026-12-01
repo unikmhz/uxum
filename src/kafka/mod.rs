@@ -47,6 +47,9 @@ pub struct KafkaProducerConfig {
     /// [librdkafka]: https://docs.confluent.io/platform/current/clients/librdkafka/html/md_CONFIGURATION.html
     #[serde(default)]
     pub gapless: bool,
+    /// Print message delivery errors of the log appender to stderr.
+    #[serde(default = "crate::util::default_true")]
+    pub report_errors: bool,
     /// Number of acknowledgements a leader broker must receive from its peers. `-1` means all.
     /// `0` disables acknowledgements altogether.
     ///
@@ -450,7 +453,18 @@ fn kafka_ms(d: Duration) -> String {
 }
 
 /// Specialized producer context to use when writing logs to Kafka topics.
-pub struct LogProducerContext;
+pub struct LogProducerContext {
+    /// Print delivery errors to stderr.
+    report_errors: bool,
+}
+
+impl LogProducerContext {
+    /// Create new context. Delivery errors are printed to stderr if `report_errors` is true.
+    #[must_use]
+    pub fn new(report_errors: bool) -> Self {
+        Self { report_errors }
+    }
+}
 
 impl ClientContext for LogProducerContext {}
 
@@ -462,6 +476,9 @@ impl ProducerContext<NoCustomPartitioner> for LogProducerContext {
         res: &Result<BorrowedMessage<'_>, (KafkaError, BorrowedMessage<'_>)>,
         _: <Self as ProducerContext>::DeliveryOpaque,
     ) {
+        if !self.report_errors {
+            return;
+        }
         if let Err((err, msg)) = res {
             eprintln!(
                 "Kafka log appender error (topic:{} partition:{} offset:{}): {err}",
@@ -486,7 +503,7 @@ impl KafkaLogAppender {
     ///
     /// Returns `Err` if an error was encountered while creating and initializing a Kafka producer.
     pub fn new(config: &KafkaProducerConfig) -> KafkaResult<Self> {
-        let producer = config.make_sync_producer(LogProducerContext)?;
+        let producer = config.make_sync_producer(LogProducerContext::new(config.report_errors))?;
         Ok(KafkaLogAppender {
             config: config.clone(),
             producer,

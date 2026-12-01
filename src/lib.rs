@@ -29,6 +29,7 @@ mod probes;
 pub mod reexport;
 mod response;
 mod runtime;
+mod secrets;
 mod signal;
 #[cfg(feature = "spiffe")]
 pub mod spiffe;
@@ -70,6 +71,7 @@ pub use self::{
     probes::{ProbeConfig, ProbeState},
     response::{GetResponseSchemas, ResponseSchema},
     runtime::{RuntimeConfig, RuntimeError},
+    secrets::{SecretError, SecretProvider},
     signal::{SignalError, SignalStream},
     tls::TlsConfig,
     tracing::TracingConfig,

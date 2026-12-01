@@ -11,7 +11,7 @@ use std::{
 
 use reqwest::{
     ClientBuilder, Identity,
-    header::{HeaderName, HeaderValue},
+    header::{HeaderMap, HeaderName, HeaderValue},
 };
 use reqwest_middleware::ClientWithMiddleware;
 use serde::{Deserialize, Serialize};
@@ -290,17 +290,18 @@ impl HttpClientConfig {
             builder = builder.timeout(request_timeout);
         }
         if !self.extra_headers.is_empty() {
-            builder = builder.default_headers(
-                self.extra_headers
-                    .iter()
-                    .filter_map(|(k, v)| {
-                        Some((
-                            HeaderName::from_str(k).ok()?,
-                            HeaderValue::from_str(v).ok()?,
-                        ))
-                    })
-                    .collect(),
-            );
+            let mut headers = HeaderMap::new();
+            for (name, value) in &self.extra_headers {
+                let invalid = |source: ::http::Error| HttpClientError::InvalidHeader {
+                    name: name.clone(),
+                    source,
+                };
+                headers.insert(
+                    HeaderName::from_str(name).map_err(|err| invalid(err.into()))?,
+                    HeaderValue::from_str(value).map_err(|err| invalid(err.into()))?,
+                );
+            }
+            builder = builder.default_headers(headers);
         }
         if let Some(timeout) = self.http2.keepalive.timeout {
             builder = builder.http2_keep_alive_timeout(timeout);
