@@ -2,6 +2,7 @@
 
 pub(crate) mod env;
 pub(crate) mod fs;
+#[cfg(feature = "grpc")]
 pub(crate) mod grpc;
 pub(crate) mod str;
 
