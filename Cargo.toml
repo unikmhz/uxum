@@ -79,7 +79,6 @@ opentelemetry-stdout = { version = "0.32", features = ["trace", "metrics", "logs
 password-hash = { version = "0.6", features = ["alloc", "phc"] }
 pbkdf2 = { version = "0.13", features = ["alloc", "getrandom", "password-hash", "phc"], optional = true }
 problemdetails = { version = "0.7", features = ["axum"] }
-prometheus = "0.14"
 prost = { version = "0.14", optional = true }
 rdkafka = { version = "0.39", features = ["ssl", "ssl-vendored", "zstd"], optional = true }
 recloser = "1.4"
