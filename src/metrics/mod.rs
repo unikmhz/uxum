@@ -44,6 +44,8 @@ use tower::{Layer, Service};
 use tracing::{Instrument, debug_span, trace};
 use url::Url;
 
+#[cfg(feature = "grpc")]
+use crate::util::grpc::grcp_status_str;
 use crate::{
     crypto::TonicTlsConfig,
     errors::{self, IoError},
@@ -951,7 +953,7 @@ where
         let method = req.method().clone();
         let scheme = li.map(|i| i.protocol.as_scheme()).unwrap_or("");
         let port = li.map(|i| i.local_addr.port()).unwrap_or(0) as i64;
-        let path = ext.get::<MatchedPath>().cloned();
+        let matched_path = ext.get::<MatchedPath>().cloned();
         let request_size = req.size_hint().upper().unwrap_or_default();
         self.state.http_server.requests_active.add(
             1,
@@ -961,6 +963,8 @@ where
                 KeyValue::new(attr::SERVER_PORT, port),
             ],
         );
+        #[cfg(feature = "grpc")]
+        let grpc_method = req.uri().path().into();
         HttpMetricsFuture {
             inner: self.inner.call(req),
             state: self.state.clone(),
@@ -968,8 +972,10 @@ where
             port,
             method,
             scheme,
-            path,
+            path: matched_path,
             request_size,
+            #[cfg(feature = "grpc")]
+            grpc_method,
         }
     }
 }
@@ -995,6 +1001,9 @@ pub struct HttpMetricsFuture<F> {
     path: Option<MatchedPath>,
     /// HTTP request size, in bytes.
     request_size: u64,
+    /// gRPC method name
+    #[cfg(feature = "grpc")]
+    grpc_method: String,
 }
 
 impl<F, U, E> Future for HttpMetricsFuture<F>
@@ -1008,7 +1017,7 @@ where
         let this = self.project();
         let resp_result = ready!(this.inner.poll(cx));
 
-        let mut labels = Vec::with_capacity(8);
+        let mut labels = Vec::new();
         labels.push(KeyValue::new(
             attr::HTTP_REQUEST_METHOD,
             this.method.to_string(),
@@ -1047,19 +1056,14 @@ where
                 .unwrap_or("http");
 
             if content_type.starts_with("application/grpc") {
-                // TODO: use proper "rpc.response.status_code" with text names of statuses
-                //       as per OpenTelemetry conventions.
-                let grpc_status_code = headers
-                    .get("grpc-status")
-                    // return status code INTERNAL instead of panicking
-                    .map(|val| val.to_str().unwrap_or("13"))
-                    // tonic will not add a grpc-status code to headers in the event of success
-                    .unwrap_or("0");
-
-                labels.push(KeyValue::new(
-                    "http.response.grpc_status_code",
-                    grpc_status_code.to_owned(),
-                ));
+                let status = resp
+                    .extensions()
+                    .get::<tonic::Status>()
+                    .map(|s| s.code())
+                    .unwrap_or(tonic::Code::Ok);
+                labels.push(KeyValue::new("rpc.status_code", grcp_status_str(status)));
+                labels.push(KeyValue::new(attr::RPC_METHOD, this.grpc_method.to_owned()));
+                labels.push(KeyValue::new(attr::RPC_SYSTEM_NAME, "grpc"));
             }
         }
         if let Some(custom_labels) = resp.extensions().get::<AdditionalMetricLabels>() {

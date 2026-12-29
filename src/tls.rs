@@ -8,7 +8,7 @@ use axum_server::{
     accept::{Accept, DefaultAcceptor},
     tls_rustls::{RustlsAcceptor, RustlsConfig, future::RustlsAcceptorFuture},
 };
-use rustls::ServerConfig;
+use rustls::{ServerConfig, crypto::aws_lc_rs};
 use rustls_pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -72,7 +72,9 @@ impl TlsConfig {
         let cert = CertificateDer::pem_slice_iter(&cert).collect::<Result<Vec<_>, _>>()?;
         let key = read_file(&self.private_key).await.map_err(err_into)?;
         let key = PrivateKeyDer::from_pem_slice(&key)?;
-        let mut config = ServerConfig::builder()
+
+        let mut config = ServerConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
+            .with_safe_default_protocol_versions()?
             .with_no_client_auth() // TODO: optional client auth?
             .with_single_cert(cert, key)?;
         config.alpn_protocols = self
